@@ -15,17 +15,19 @@
 // Standalone artwork harnesses have no UIApplication.
 #ifdef SGR_ARTWORK_PREPARE_PROBE
 BOOL SGRArtworkAppIsActive(void);
-static inline BOOL SGRArtworkAppCanPrepare(void) { return YES; }
 #else
 static inline BOOL SGRArtworkAppIsActive(void) {
     UIApplication *app = UIApplication.sharedApplication;
     return !app || app.applicationState == UIApplicationStateActive;
 }
-static inline BOOL SGRArtworkAppCanPrepare(void) {
-    UIApplication *app = UIApplication.sharedApplication;
-    return !app || app.applicationState != UIApplicationStateBackground;
-}
 #endif
+
+// UIKit can still report Background inside WillEnterForeground. Entry authorizes static work only.
+static inline BOOL SGRArtworkAppCanPrepare(BOOL resigned, BOOL enteringForeground) {
+    return enteringForeground || (!resigned && SGRArtworkAppIsActive());
+}
+BOOL SGRArtworkSceneCanPrepare(UIWindow *window);
+extern NSNotificationName const SGRArtworkSceneDidChangeNotification;
 
 // Posted on the main thread by a field whose color changed, with the field as the object and the
 // new color under "color".
@@ -73,8 +75,8 @@ extern NSNotificationName const SGRFieldPaletteDidChangeNotification;
 @property (nonatomic, readonly) UIColor *resolvedColor;
 
 // The color from the artwork's main color rather than its bottom edge (SGRPaletteRequest's mainColor): a
-// playlist, album or artist page, whose cover dissolves into the field. The player keeps the edge, where its
-// backdrop meets the color. Set before the first artwork.
+// playlist, artist page or album card. Changing this rereads the retained image, so an open album can
+// switch between its card and a full-screen cover dissolving into the bottom edge.
 @property (nonatomic) BOOL mainColor;
 
 // A color Spotify already has for the page (the player's background color, the album's wash), made fit

@@ -28,6 +28,7 @@ static NSMutableArray<UIImage *> *fieldRequests, *accentRequests;
 static BOOL active = YES;
 static BOOL sg_resigned = NO;
 static BOOL sg_enteringForeground = NO;
+static SGRArtworkField *sg_field;
 BOOL SGRArtworkAppIsActive(void) { return active; }
 static NSUInteger accents;
 static BOOL SGRPlayerFollowsCover(void) { return YES; }
@@ -39,7 +40,7 @@ static void SGRPlayerSetCoverAccent(UIColor *color) { accents++; }
     if (request.flow) [accentRequests addObject:image];
     else [fieldRequests addObject:image];
     SGRPalette *palette = [SGRPalette new];
-    palette.fieldColor = request.flow ? UIColor.cyanColor : UIColor.redColor;
+    palette.fieldColor = request.flow ? UIColor.cyanColor : request.mainColor ? UIColor.blueColor : UIColor.redColor;
     if (request.backdropSize.width > 0) {
         palette.backdrop = image;
         palette.fieldColor = UIColor.greenColor;
@@ -190,6 +191,16 @@ static void checkSceneOnlyBackgroundAndMove(UIImage *image, UIImage *second) {
     [field setArtwork:second identity:@"scene2" animated:NO];
     check(accentRequests.count == 0, "backgrounded scene defers field palette work");
 
+    sceneA.activationState = UISceneActivationStateBackground;
+    [NSNotificationCenter.defaultCenter postNotificationName:UISceneWillEnterForegroundNotification object:sceneA];
+    check(accentRequests.count == 1 && accentRequests.firstObject == second && !field.artworkMoving,
+          "scene entry reads the current palette without motion before the scene accessor advances");
+    deliver(takeReplies());
+    [accentRequests removeAllObjects];
+    [NSNotificationCenter.defaultCenter postNotificationName:UISceneDidEnterBackgroundNotification object:sceneA];
+    [field setArtwork:image identity:@"scene3" animated:NO];
+    [field setArtwork:second identity:@"scene4" animated:NO];
+
     // Moving field to an active scene flushes deferred palette and resumes motion without app activation.
     field.hostWindow = windowB;
     [field didMoveToWindow];
@@ -310,6 +321,14 @@ int main(void) {
         check(!showsFlow(returning) && [returning.fieldColor isEqual:UIColor.redColor],
               "leaving Colours retires its pending palette and applies the still-mode palette");
 
+        returning.mainColor = YES;
+        [returning setArtwork:image identity:@"cover" animated:NO];
+        deliver(takeReplies());
+        check([returning.fieldColor isEqual:UIColor.blueColor], "same cover switches from edge to dominant color");
+        returning.mainColor = NO;
+        deliver(takeReplies());
+        check([returning.fieldColor isEqual:UIColor.redColor], "same cover switches back to its edge color");
+
         SGRArtworkField *fluid = [[SGRArtworkField alloc] initWithFrame:CGRectMake(0, 0, 300, 500)];
         fluid.showsBackdrop = YES;
         fluid.fluid = YES;
@@ -339,6 +358,11 @@ int main(void) {
         deliver(takeReplies());
         check(covered && showsBackdrop(fluid, image),
               "a completed still backdrop returns after another Fluid round trip");
+        fluid.fluid = YES;
+        [fluid clearArtwork];
+        [fluid setProvisionalColor:UIColor.blueColor];
+        check([fluid.fieldColor isEqual:UIColor.blueColor],
+              "a field cleared after a background skip shows Spotify's color while waiting for new artwork");
         // A still-only field never registered the motion observers. It must resume too.
         SGRArtworkField *still = [[SGRArtworkField alloc] initWithFrame:field.bounds];
         still.showsBackdrop = YES;
