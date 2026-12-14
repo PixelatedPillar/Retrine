@@ -157,6 +157,7 @@ CGRect SGRPlayerCoverCDFrameIn(UIView *host, CFTimeInterval *phase);
 - (void)retire;
 @end
 BOOL SGRCompactMorphSupported(Class compact);
+void SGRPlayerMorphLeavingPage(UIView *player);
 // The scale the cover is drawn at: 1 while playing, its shrink while paused, so a stand-in can draw its
 // corners the size the cover's are.
 CGFloat SGRPlayerCoverScale(void);
@@ -454,6 +455,7 @@ void SGRProgressRailChanged(UISlider *slider, BOOL tracking);
 void SGRProgressPlaybackChanged(double seconds, double rate);
 void SGRProgressVisibilityChanged(void);
 void SGRProgressControlsFaded(BOOL finished);
+void SGRPlayerInkHidden(BOOL hidden);
 // A cover in the player laid out: hides it while a clip plays.
 void SGRPlayerMotionCoverLaidOut(void);
 // A clip is playing in place of the cover, which is then hidden: the lyrics' thumbnail and the open's

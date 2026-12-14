@@ -104,6 +104,10 @@ extern NSNotificationName const SGRFieldPaletteDidChangeNotification;
 // one that knows it has none releases itself (-showPage). Called from the page's own pass, which keeps the
 // veil on top; nothing once the page has been shown, so a page coming back is never held again.
 - (void)holdPage:(UIView *)page;
+// A cached replacement is loading. Keep the original veil through its first frame,
+// never beyond the existing hold limit or over a page already shown.
+@property (nonatomic) BOOL awaitingArtwork;
+@property (nonatomic, readonly) BOOL sgr_readyForPageZoom;
 - (void)showPage;
 @end
 
@@ -114,6 +118,8 @@ extern const NSTimeInterval SGRFieldHoldLimit;
 // The color a field asked to paint `color` shows (its -fieldColor then): the redesign paints Spotify's base greys
 // black (SGRAmoled.x), and this is that rule's answer, read off a layer. nil for nil. Main thread.
 UIColor *SGRFieldShownColor(UIColor *color);
+// A designated artwork background isn't Spotify's base surface even when dark grey.
+void SGRPreserveArtworkColor(UIColor *color);
 
 // Album, artist and playlist fields: page-sized, behind its contents, bleeding 600pt above and below,
 // using the artwork's main color. Keys remain page-specific; pageName is the existing diagnostic name.

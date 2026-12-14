@@ -28,7 +28,7 @@
 #import <CoreImage/CoreImage.h>
 #import "Core/SGCore.h"
 #import "Redesigned/Kit/SGRKit.h"
-#import "Redesigned/ContextMenu/MenuLayout.h"
+#import "Shared/ContextMenu/MenuLayout.h"
 #import "Redesigned/Kit/SGRMotionBudget.h"
 #import "Redesigned/Kit/SGRHeaderClip.h"
 #import "Redesigned/Player/Player.h"
@@ -37,6 +37,7 @@
 #import "Redesigned/Kit/SGRHeroVeil.h"
 #import "Shared/AnimatedArtwork/AnimatedArtwork.h"
 #import "Shared/AnimatedArtwork/SGMotionClip.h"
+#import "Shared/AnimatedArtwork/SGMotionCatalog.h"
 #import "Shared/AnimatedArtwork/SGAlbumCovers.h"
 #import "Album.h"
 #import "AlbumNotes.h"
@@ -439,6 +440,7 @@ static SGRCoverRender *renderCover(UIImage *cover, SGRCoverDrawing d) {
 @property (nonatomic) CGRect chrome;
 @property (nonatomic) CGRect besideFrame;
 @property (nonatomic, readonly) CGFloat motionAspect;
+@property (nonatomic, readonly) CGFloat stillAspect;
 @property (nonatomic, readonly) BOOL displaysMotion;
 @property (nonatomic) CGFloat fullBleedTitleTop;
 @property (nonatomic) BOOL hasFullBleedLayout;
@@ -483,6 +485,9 @@ static UIView *arrangedHeaderItem(UIView *header);
     SGRCoverReading *_coverReading, *_stillReading;   // the cover's, and its animated cover's first frame's
     NSURL *_stillFile;                                // the animated cover _stillReading is (being) read from
     UIImage *_poster;
+    UIColor *_detailBackground;
+    UIImage *_editorial;
+    CALayer *_tallStill;
     CALayer *_render;                                 // the drawn picture over the cover, nil until one is drawn
     CGFloat _renderTop;                               // where it begins, down to the hero's bottom
     CGFloat _renderDissolveHeight;
@@ -553,6 +558,7 @@ static char kScrollContext;
         SGRAlbumHero *hero = weakHero;
         if (!hero) return;
         hero->_overlayImage = image;
+        if (image && hero->_editorial) [hero sgr_dropMotion];
         [hero sgr_setPicture:image ?: hero->_picture.image];
     });
     _clipPage = [[SGRHeaderPage alloc] initWithRefresh:^{ [weakHero sgr_updateMotion]; }];
@@ -583,7 +589,7 @@ static char kScrollContext;
 // blurred and dimmed; a picture across the hero, full screen or a clip over the square, is the hero's, moved and all.
 - (void)sgr_fitVeil {
     BOOL square = !_fullCover && _motion.opacity != 1;
-    CALayer *picture = (_extension ?: _picture).layer;
+    CALayer *picture = self.stillAspect > 1 ? _tallStill : (_extension ?: _picture).layer;
     NSArray<CALayer *> *art = _motion ? @[picture, _motion] : @[picture];
     if (_render) art = [art arrayByAddingObject:_render];
     _veil.art = square ? @[] : art;
@@ -593,6 +599,7 @@ static char kScrollContext;
 - (CGRect)sgr_mediaFrame {
     CGRect bounds = self.restBounds;
     CGFloat inset = _hasFullBleedLayout && CGRectIsEmpty(_besideFrame) ? artworkInset(self.superview) : 0;
+    if (self.stillAspect > 1) inset = MIN(inset, kChromeGapPoints);
     return CGRectMake(0, inset, bounds.size.width, MAX(0, bounds.size.height - inset));
 }
 
@@ -609,7 +616,13 @@ static char kScrollContext;
 
 - (void)setBesideFrame:(CGRect)frame {
     if (CGRectEqualToRect(_besideFrame, frame)) return;
+    BOOL wasTall = self.stillAspect > 0;
     _besideFrame = frame;
+    if (!CGRectIsEmpty(frame)) SGRAlbumField(self).awaitingArtwork = NO;
+    if (wasTall != (self.stillAspect > 0)) {
+        [self sgr_syncStillColor];
+        if (self.sgr_adaptive) [self sgr_readCover:_shownPicture];
+    }
     [self sgr_place];
     [self setNeedsLayout];
 }
@@ -682,7 +695,12 @@ static char kScrollContext;
 }
 
 - (BOOL)sgr_adaptive {
-    return _fullCover && adaptiveCoverOn();
+    return _fullCover && !self.stillAspect && adaptiveCoverOn();
+}
+
+- (CGFloat)stillAspect {
+    if (!_tallStill || !_fullCover || !CGRectIsEmpty(_besideFrame)) return 0;
+    return _editorial.size.height / _editorial.size.width;
 }
 
 - (void)setFieldColor:(UIColor *)color {
@@ -730,6 +748,11 @@ static char kScrollContext;
     [CATransaction setDisableActions:YES];
     [_veil artWillLayOut];
     _artwork.frame = [self sgr_mediaFrame];
+    _tallStill.hidden = !self.stillAspect;
+    if (self.stillAspect) {
+        CGFloat width = _artwork.bounds.size.width;
+        _tallStill.frame = CGRectMake(0, 0, width, width * self.stillAspect);
+    }
     CAReplicatorLayer *surface = (CAReplicatorLayer *)_artwork.layer;
     surface.instanceCount = _artwork.frame.origin.y > 0 ? 2 : 1;
     surface.instanceTransform = CATransform3DScale(CATransform3DMakeTranslation(0, -surface.bounds.size.height, 0), 1, -1, 1);
@@ -785,7 +808,7 @@ static char kScrollContext;
 // The reading's color to the page's field (nil gives it back the cover's main color), which hands it back to the hero
 // through -setFieldColor:, and the picture drawn for it.
 - (void)sgr_showReading {
-    SGRAlbumSetCoverColor(self, [self sgr_reading].pageColor);
+    SGRAlbumSetCoverColor(self, (self.displaysMotion ? _detailBackground : nil) ?: [self sgr_reading].pageColor);
     [self sgr_render];
     [self sgr_fitDissolve];
 }
@@ -812,6 +835,10 @@ static char kScrollContext;
 // A clip may already be visible when the page switches from Card to Full Screen.
 - (void)sgr_readStill {
     if (!_fullCover || _stillFile || _motion.opacity != 1) return;
+    if (_detailBackground && !self.sgr_adaptive) {
+        SGRAlbumSetCoverColor(self, _detailBackground);
+        return;
+    }
     NSURL *file = _clip.file;
     _stillFile = file;
     NSUInteger generation = _motionGeneration;
@@ -858,7 +885,7 @@ static char kScrollContext;
     CGFloat width = bounds.size.width, height = bounds.size.height;
     UIColor *color = _fieldColor;
     if (!self.sgr_adaptive) {
-        self.dissolveHeight = 0;
+        self.dissolveHeight = self.stillAspect ? SGRHeaderInfoTitleRise + kScrimLead : 0;
         _dissolve.hidden = YES;
         return;
     }
@@ -1028,9 +1055,9 @@ NSString *SGRAlbumCoverURI(UIView *hero) {
     BOOL changedRelease = release.length && _motionRelease.length && ![_motionRelease isEqual:release];
     if (!_motionInvalidated && _motionPage == page && !changedRelease && (_motionAlbum == key || [key isEqualToString:_motionAlbum])) {
         BOOL sameURI = _motionURI == albumURI || [_motionURI isEqual:albumURI];
-        BOOL lateURI = !_motionURI && albumURI.length && !_clip;
+        if (!albumURI) return;
         NSError *error = nil;
-        if (sameURI || (!lateURI && !_choiceTicket && !SGAlbumCoverChoice(albumURI, &error) && !error)) {
+        if (sameURI || (!_motionURI && _clip && !_choiceTicket && !SGAlbumCoverChoice(albumURI, &error) && !error)) {
             _motionURI = [albumURI copy];
             if (release) _motionRelease = [release copy];
             return;
@@ -1047,7 +1074,7 @@ NSString *SGRAlbumCoverURI(UIView *hero) {
     _motionAlbum = [key copy];
     // Stop owning A immediately, not only when B supplies a replacement clip.
     [self sgr_dropMotion];
-    if (!SGEnabled(SGRKeyAlbumMotion)) return;
+    if (!SGEnabled(SGRKeyAlbumMotion)) { SGRAlbumField(self).awaitingArtwork = NO; return; }
     // The player's size: at the screen's full width a square cover ran to the 1920 stream, tens of MB.
     CGFloat pixels = SGMotionPixels();
     __weak SGRAlbumHero *weakSelf = self;
@@ -1056,16 +1083,35 @@ NSString *SGRAlbumCoverURI(UIView *hero) {
         SGRAlbumHero *hero = weakSelf;
         if (file && hero && hero->_motionGeneration == generation && SGRAlbumPageOf(hero) == weakPage) [hero showMotion:file];
     });
-    if (_choiceTicket || !key || !SGMotionAppleMusicOn()) return;
+    BOOL lookup = !_choiceTicket && key && SGMotionAppleMusicOn();
+    SGRAlbumField(self).awaitingArtwork = lookup && albumURI && CGRectIsEmpty(_besideFrame) &&
+        SGMotionPageHasArtwork(albumURI, artist, album, _fullCover && !_overlayImage);
+    if (!lookup) return;
+    void (^still)(SGMotionIdentifierOutcome) = ^(SGMotionIdentifierOutcome outcome) {
+        SGRAlbumHero *hero = weakSelf;
+        if (!hero || hero->_overlayImage || !albumURI || !SGMotionAppleMusicOn()) {
+            SGRAlbumField(hero).awaitingArtwork = NO;
+            return;
+        }
+        if (!hero->_fullCover || !CGRectIsEmpty(hero->_besideFrame)) SGRAlbumField(hero).awaitingArtwork = NO;
+        SGMotionPageStill(artist, album, albumURI, outcome, pixels, ^(UIImage *image, UIColor *background) {
+            SGRAlbumHero *target = weakSelf;
+            if (!target || target->_motionGeneration != generation || SGRAlbumPageOf(target) != weakPage || target->_clip) return;
+            if (!image || target->_overlayImage) { SGRAlbumField(target).awaitingArtwork = NO; return; }
+            [target sgr_installStill:image background:background];
+        });
+    };
     // Tall, as the Music app's album page: the hero runs past the title, taller than wide, and a square clip
     // filled into it lost its sides. An album with only a square clip gets that one.
-    void (^byTitle)(BOOL) = ^(BOOL persist) {
-        SGMotionPageAlbumCover(artist, album, albumURI, persist, pixels, ^(NSURL *file, BOOL identified) {
+    void (^byTitle)(SGMotionIdentifierOutcome) = ^(SGMotionIdentifierOutcome outcome) {
+        SGMotionPageAlbumCover(artist, album, albumURI, outcome != SGMotionIdentifierMetadataUnavailable, pixels, ^(NSURL *file, BOOL identified) {
             SGRAlbumHero *hero = weakSelf;
             UIView *owner = weakPage;
             if (!hero || hero->_motionGeneration != generation || SGRAlbumPageOf(hero) != owner) return;
             if (file) { [hero showMotion:file]; return; }
-            if (identified || !SGMotionAppleMusicOn()) return;
+            if (identified) { still(outcome); return; }
+            SGRAlbumField(hero).awaitingArtwork = NO;
+            if (!SGMotionAppleMusicOn()) return;
             // Only one row clip may take ownership of this hero.
             __block BOOL shown = NO;
             void (^show)(NSURL *) = ^(NSURL *clip) {
@@ -1100,16 +1146,18 @@ NSString *SGRAlbumCoverURI(UIView *hero) {
     // answer; a still edition they name may not be the one of Apple's that moves (a reissue's barcode), so the title
     // is asked then too, among Apple's releases of the album's year only (SGMotionPageStillEditionCover). Only an album
     // they cannot name goes to the title of every year and the rows.
-    if (!albumURI) { byTitle(YES); return; }
+    if (!albumURI) { byTitle(SGMotionIdentifierMiss); return; }
     SGMotionPageIdentifierCover(albumURI, artist, album, pixels, ^(NSURL *file, SGMotionIdentifierOutcome outcome) {
         SGRAlbumHero *hero = weakSelf;
         if (!hero || hero->_motionGeneration != generation || SGRAlbumPageOf(hero) != weakPage) return;
         if (file) { [hero showMotion:file]; return; }
-        if (SGMotionIdentifierPermitsTitleFallback(outcome)) { byTitle(outcome != SGMotionIdentifierMetadataUnavailable); return; }
-        if (outcome != SGMotionIdentifierStill) return;
+        if (SGMotionIdentifierPermitsTitleFallback(outcome)) { byTitle(outcome); return; }
+        if (outcome != SGMotionIdentifierStill) { SGRAlbumField(hero).awaitingArtwork = NO; return; }
         SGMotionPageStillEditionCover(albumURI, artist, album, pixels, ^(NSURL *clip) {
             SGRAlbumHero *target = weakSelf;
-            if (clip && target && target->_motionGeneration == generation && SGRAlbumPageOf(target) == weakPage) [target showMotion:clip];
+            if (!target || target->_motionGeneration != generation || SGRAlbumPageOf(target) != weakPage) return;
+            if (clip) [target showMotion:clip];
+            else still(outcome);
         });
     });
 }
@@ -1118,7 +1166,56 @@ NSString *SGRAlbumCoverURI(UIView *hero) {
 // first frame is decoded, and only then does the clip fade in: a fade started at once was spent on a layer
 // with nothing in it, and the clip cut in after it.
 - (void)showMotion:(NSURL *)file {
+    NSURL *address = SGMotionHandoffAddress(file);
+    if (!address || !_artistName.length || !_albumName.length || _choiceTicket) {
+        [self sgr_installMotion:file background:nil];
+        return;
+    }
+    NSUInteger generation = _motionGeneration;
+    __weak SGRAlbumHero *weakSelf = self;
+    SGMotionPageDetail(_artistName, _albumName, address, SGMotionPixels(), ^(NSURL *detail, UIColor *background) {
+        SGRAlbumHero *hero = weakSelf;
+        if (!hero || generation != hero->_motionGeneration || SGRAlbumPageOf(hero) != hero->_motionPage) return;
+        [hero sgr_installMotion:detail ?: file background:background];
+    });
+}
+
+- (void)sgr_useBackground:(UIColor *)background {
+    CGFloat r, g, b, a;
+    [background getRed:&r green:&g blue:&b alpha:&a];
+    SGRLabToRGB(SGRCoverPageLab(SGRLabFromRGB(r, g, b), SGRIncreaseContrast()), &r, &g, &b);
+    _detailBackground = [UIColor colorWithRed:r green:g blue:b alpha:1];
+    SGRPreserveArtworkColor(_detailBackground);
+}
+
+- (void)sgr_installStill:(UIImage *)image background:(UIColor *)background {
+    _editorial = image;
+    [self sgr_useBackground:background];
+    if ([self sgr_deferExpansion]) [self sgr_watchViewport];
+    else [self sgr_showEditorial];
+}
+
+- (void)sgr_syncStillColor {
+    if (self.stillAspect) [self sgr_dropRender];
+    SGRAlbumSetCoverColor(self, self.stillAspect ? _detailBackground : nil);
+}
+
+- (void)sgr_showEditorial {
+    _tallStill = [CALayer layer];
+    _tallStill.contents = (__bridge id)_editorial.CGImage;
+    _tallStill.zPosition = 0.5;
+    [_artwork.layer addSublayer:_tallStill];
+    if (self.stillAspect) [self sgr_syncStillColor];
+    if (!self.stillAspect || !arrangedHeaderItem(self.superview)) SGRAlbumField(self).awaitingArtwork = NO;
+    [self sgr_fitVeil];
+    [self setNeedsLayout];
+    [self.superview setNeedsLayout];
+    [SGRAlbumPageOf(self) setNeedsLayout];
+}
+
+- (void)sgr_installMotion:(NSURL *)file background:(UIColor *)background {
     [self sgr_dropMotion];
+    if (background) [self sgr_useBackground:background];
     __weak SGRAlbumHero *weakSelf = self;
     _clip = [[SGRHeaderClip alloc] initWithFile:file appearance:^(BOOL shown, BOOL entrance) {
         [weakSelf sgr_motionShown:shown entrance:entrance];
@@ -1129,18 +1226,27 @@ NSString *SGRAlbumCoverURI(UIView *hero) {
     [_clip setFrame:_artwork.bounds];
     [_artwork.layer addSublayer:_motion];
     [self sgr_fitVeil];
-    _motionScrolls = [NSHashTable weakObjectsHashTable];
-    SGRObserveVisibility(self, ^{ [weakSelf sgr_motionHierarchyChanged]; });
-    [self sgr_motionHierarchyChanged];
+    [self sgr_watchViewport];
     SGLog(@"redesign album: animated cover %@", file.lastPathComponent);
 }
 
-- (void)sgr_dropMotion {
+- (void)sgr_watchViewport {
+    __weak SGRAlbumHero *weakSelf = self;
+    _motionScrolls = [NSHashTable weakObjectsHashTable];
+    SGRObserveVisibility(self, ^{ [weakSelf sgr_motionHierarchyChanged]; });
+    [self sgr_motionHierarchyChanged];
+}
+
+- (void)sgr_stopWatchingViewport {
     if (_motionScrolls) {
         SGRObserveVisibility(self, nil);
         SGRBindViewportScrolls(nil, _motionScrolls, self, &kScrollContext);
         _motionScrolls = nil;
     }
+}
+
+- (void)sgr_dropMotion {
+    [self sgr_stopWatchingViewport];
     [_clip invalidate];
     _clip = nil;
     _motion = nil;
@@ -1149,6 +1255,15 @@ NSString *SGRAlbumCoverURI(UIView *hero) {
         [self.superview setNeedsLayout];
     }
     if (_poster && self.superview) SGRAlbumSetArtwork(self, _shownPicture);
+    if (_detailBackground && !self.sgr_adaptive && self.superview) SGRAlbumSetCoverColor(self, nil);
+    _detailBackground = nil;
+    if (_editorial) {
+        _editorial = nil;
+        [_tallStill removeFromSuperlayer];
+        _tallStill = nil;
+        [self setNeedsLayout];
+        [self.superview setNeedsLayout];
+    }
     [self sgr_clearStill];
     [self sgr_fitVeil];
     // The page goes back to the cover's reading. Not from -dealloc, out of the page by then.
@@ -1183,7 +1298,8 @@ NSString *SGRAlbumCoverURI(UIView *hero) {
     NSArray<CALayer *> *fading = _fullCover ? @[_motion] : @[_motion, self.scrim];
     if (shown) self.scrim.hidden = NO;
     [self setNeedsLayout];
-    if (entrance && self.window && !SGRReduceMotion()) {
+    SGRArtworkField *field = SGRAlbumField(self);
+    if (entrance && self.window && !field.awaitingArtwork && !SGRReduceMotion()) {
         CABasicAnimation *fade = [CABasicAnimation animationWithKeyPath:@"opacity"];
         fade.fromValue = @0;
         fade.toValue = @1;
@@ -1194,7 +1310,9 @@ NSString *SGRAlbumCoverURI(UIView *hero) {
     [CATransaction commit];
     // The clip's first frame now gives the page its color and the dissolve its start.
     if (self.sgr_adaptive) [self sgr_showReading];
+    else if (_detailBackground && _fullCover) SGRAlbumSetCoverColor(self, shown ? _detailBackground : nil);
     else if (_poster) SGRAlbumSetArtwork(self, shown ? _poster : _shownPicture);
+    if (shown && !arrangedHeaderItem(self.superview)) field.awaitingArtwork = NO;
 }
 
 // The power state is reported off the main thread.
@@ -1208,11 +1326,21 @@ NSString *SGRAlbumCoverURI(UIView *hero) {
     [self sgr_updateMotion];
 }
 
+- (BOOL)sgr_deferExpansion {
+    if (!CGRectIsEmpty(_besideFrame) || !arrangedHeaderItem(self.superview)) return NO;
+    UIScrollView *scroll = SGRStretchHeroScrollAbove(self);
+    return scroll.contentOffset.y + scroll.adjustedContentInset.top > 0;
+}
+
 // The clip moves under the conditions the player's does (Player/PlayerMotion.x), and only with Auto-Play
 // Video Previews on; otherwise it holds its frame. Off screen it stops: an album page left on the
 // navigation stack would otherwise keep decoding.
 - (void)sgr_updateMotion {
     [_clipPage bindHeader:self];
+    if (_editorial && !_tallStill && ![self sgr_deferExpansion]) {
+        [self sgr_stopWatchingViewport];
+        [self sgr_showEditorial];
+    }
     if (!_clip) return;
     UIApplicationState state = UIApplication.sharedApplication.applicationState;
     BOOL background = _background || state == UIApplicationStateBackground || SGRSceneBackgrounded(self.window);
@@ -1220,10 +1348,7 @@ NSString *SGRAlbumCoverURI(UIView *hero) {
     BOOL visible = !background &&
                    [_clipPage visibleInViewport:SGRViewInViewport(self, SGRSettledPlayerRect(self.window))];
     // The first decoded frame reserves the clip's height above the tracks. Don't move them under a scroll.
-    if (visible && !_motionAspect && CGRectIsEmpty(_besideFrame) && arrangedHeaderItem(self.superview)) {
-        UIScrollView *scroll = SGRStretchHeroScrollAbove(self);
-        if (scroll.contentOffset.y + scroll.adjustedContentInset.top > 0) visible = NO;
-    }
+    if (visible && !_motionAspect && [self sgr_deferExpansion]) visible = NO;
     BOOL may = SGMotionHeaderMayPlay(visible, front, SGRReduceMotion(),
                                    SGRMotionHeldForPowerOrHeat(), UIAccessibilityIsVideoAutoplayEnabled());
     [_clip updateVisible:visible active:front mayPlay:may];
@@ -1337,6 +1462,7 @@ NSString *SGRAlbumCoverURI(UIView *hero) {
     }
     // The page's field takes its color from the same picture.
     SGRAlbumSetArtwork(self, self.displaysMotion && _poster ? _poster : image);
+    if (self.stillAspect) [self sgr_syncStillColor];
     if (self.sgr_adaptive) [self sgr_readCover:image];
     if (changedLayout && full) [self sgr_readStill];
 }
@@ -1371,6 +1497,7 @@ static void applyHero(UIView *header, UIView *cover, CGFloat bottom, const SGRHe
     CGFloat displayedAspect = 0;
     if (fullBleed) {
         if (hero.displaysMotion) displayedAspect = hero.motionAspect;
+        else if (hero.stillAspect) displayedAspect = hero.stillAspect;
         else if (SGRPageFullCover(SGRKeyAlbumFullCover)) displayedAspect = 1.0;
     }
     CGFloat displayed = displayedAspect > 0 ? round(MIN(header.bounds.size.width * displayedAspect + artworkInset(header),
@@ -1469,15 +1596,6 @@ static void followHeaderPrefs(UIView *header) {
     [headers addObject:header];
 }
 
-static NSString *creativeWorkURI(UIView *page) {
-    for (UIResponder *r = page.nextResponder; r; r = r.nextResponder) {
-        if (![r isKindOfClass:UIViewController.class]) continue;
-        NSString *uri = SGRPageURI(r, @"spt_pageURI") ?: SGRPageURI(r, @"URI");
-        if ([uri hasPrefix:@"spotify:show:"] || SGSpotifyValidURI(uri, @"album")) return uri;
-    }
-    return nil;
-}
-
 // The Kit's view over the whole header, its content on the header's bottom edge; Spotify's own column goes.
 static SGRHeaderInfo *applyInfo(UIView *header, UIView *page, NSString **artist, NSString **album) {
     SGRHeaderInfo *info = objc_getAssociatedObject(header, &kInfoKey);
@@ -1527,7 +1645,7 @@ static SGRHeaderInfo *applyInfo(UIView *header, UIView *page, NSString **artist,
 
     // More, pinned over the page rather than left in the header, which is blanked and scrolls away.
     UIView *more = SGRFindByIdentifier(header, @"Components.UI.ContextMenuButton*", &kMoreKey);
-    NSString *uri = creativeWorkURI(page) ?: SGRAlbumCoverURI(header);
+    NSString *uri = SGRCreativeWorkURI(page) ?: SGRAlbumCoverURI(header);
     BOOL show = [uri hasPrefix:@"spotify:show:"];
     SGRMirrorButton *pinned = SGRPinnedMore(page, &kPinnedMoreKey, more);
     pinned.menuLayoutKey = show ? nil : SGRKeyAlbumMenuLayout;
@@ -1731,7 +1849,7 @@ static void applyHeader(UIView *header, UIView *page) {
         clearHeightRequest(header);
         return;
     }
-    SGRAlbumHoldPage(page);
+    [SGRAlbumField(page) holdPage:page];
     applyWash(page);
     NSString *artist, *album;
     SGRHeaderInfo *info = applyInfo(header, page, &artist, &album);
@@ -1766,29 +1884,34 @@ static void applyHeader(UIView *header, UIView *page) {
         stackedParent:header stackedFrame:header.bounds
         more:objc_getAssociatedObject(page, &kPinnedMoreKey) download:objc_getAssociatedObject(page, &kPinnedDownloadKey)
         refresh:^{ if (weakHeader && weakPage) applyHeader(weakHeader, weakPage); }];
-    existingHero.besideFrame = beside;
-
     UIView *headerItem = arrangedHeaderItem(header);
     CGFloat artworkAspect = 0;
-    if (headerItem && cover && ![creativeWorkURI(page) hasPrefix:@"spotify:show:"] && CGRectIsEmpty(beside)) {
+    // stillAspect must see this pass's placement when returning from Cover Beside.
+    if (!info.showActions) existingHero.besideFrame = beside;
+    if (headerItem && cover && !info.showActions && CGRectIsEmpty(beside)) {
         if (existingHero.motionAspect > 0) artworkAspect = existingHero.motionAspect;
+        else if (existingHero.stillAspect) artworkAspect = existingHero.stillAspect;
         else if (SGRPageFullCover(SGRKeyAlbumFullCover)) artworkAspect = 1.0;
     }
     BOOL fullBleed = artworkAspect > 0;
+    // A KVO-observed Spotify header can resize with the stack without reporting layout to us.
+    info.autoresizingMask = fullBleed ? UIViewAutoresizingFlexibleHeight : UIViewAutoresizingNone;
     CGFloat stackedContentHeight = [info stackedContentHeightForWidth:size.width];
     // Spotify's header grows and shrinks as its Play turns to Pause (issue #25), its title row does not;
     // in full-bleed layout the title sits in the dissolve, at most a page width below the top.
-    CGFloat targetPin = (!fullBleed && title.window) ? [title convertRect:title.bounds toView:header].origin.y : 0;
+    CGFloat targetPin = (!fullBleed && !info.showActions && title.window) ? [title convertRect:title.bounds toView:header].origin.y : 0;
     if (fabs(targetPin - info.pinnedTop) > 0.5) {
         info.pinnedTop = targetPin;
         [info setNeedsLayout];
     }
 
     BOOL requestCleared = NO;
+    BOOL waitingForHeight = NO;
     if (fullBleed && size.width >= kMinHero && (requestActive || size.height >= kMinHero)) {
         CGFloat titleTop = MIN(size.width, round(size.width * artworkAspect) + artworkInset(header) - SGRHeaderInfoTitleRise);
         CGFloat targetHeight = titleTop + stackedContentHeight + SGRHeaderInfoBottom;
-        // The arranged item takes the new height after this pass; lay out its info before the next scroll.
+        // The stack takes the new minimum after this pass. Don't reveal a cached cover at the old height.
+        waitingForHeight = size.height + 0.5 < targetHeight;
         if (applyHeightRequest(header, headerItem, targetHeight))
             dispatch_async(dispatch_get_main_queue(), ^{ [weakPage setNeedsLayout]; });
     } else if (!fullBleed) {
@@ -1798,6 +1921,12 @@ static void applyHeader(UIView *header, UIView *page) {
     requestActive = activeRequest.constraint.active;
 
     SGRHeaderPlacement live = [info stackedPlacementForSize:size pinnedTop:info.pinnedTop];
+    // Spotify puts a show's title beside its thumbnail. The centered title needs the square above it instead.
+    if (info.showActions && cover && CGRectIsEmpty(beside)) {
+        CGFloat side = MIN(cover.bounds.size.width, live.titleTop - top - kChromeGapPoints);
+        if (side > 0) beside = CGRectMake(round((size.width - side) / 2), top, side, side);
+    }
+    if (info.showActions) existingHero.besideFrame = beside;
     CGFloat rest = [objc_getAssociatedObject(header, &kHeaderHeightKey) doubleValue];
     if (!requestCleared && cover && size.height >= kMinHero && (!requestActive || rest < kMinHero) && size.height > rest) {
         rest = size.height;
@@ -1811,11 +1940,23 @@ static void applyHeader(UIView *header, UIView *page) {
     SGRAlbumHero *hero = objc_getAssociatedObject(header, &kHeroKey);
     hero.besideFrame = beside;
     hero.chrome = pinnedChrome(header, page);
+    if (!waitingForHeight && (hero.displaysMotion || hero.stillAspect)) SGRAlbumField(page).awaitingArtwork = NO;
     header.accessibilityElements = info.sgr_coverBeside ? @[hero, info] : nil;
     // The header scrolls with the page's scroll view, the hero and the info with it. Spotify fades its header
     // element as the page scrolls; over the Music app's layout that left the title, the artist and the row faint
     // under the bar, so the element stays solid and the info is clipped under the bar instead.
     UIScrollView *scroll = SGRStretchHeroScrollAbove(header);
+    // Both the overlay and its mirrored container blur the show's pinned tab labels.
+    if (info.showActions) {
+        if (@available(iOS 26.0, *)) {
+            for (UIView *v in scroll.superview.subviews) {
+                if (![v isKindOfClass:UIScrollView.class]) continue;
+                if (v != scroll && ![v.accessibilityIdentifier isEqual:@"PCFFTabLayoutViewController.containerScrollView"]) continue;
+                UIScrollEdgeEffect *edge = ((UIScrollView *)v).topEdgeEffect;
+                if (!edge.hidden) edge.hidden = YES;
+            }
+        }
+    }
     SGRKeepOpaque(header.superview);
     [info clipUnderTopBarFollowing:scroll];
     SGRHeroVeil *veil = hero.veil;
@@ -1855,7 +1996,7 @@ static void applyPage(UIView *page) {
     UIView *button = (UIView *)self;
     if (button.layer.hidden || ![button.accessibilityIdentifier isEqualToString:@"header-play-button"]) return;
     UIView *page = SGRAlbumPageOf(button);
-    if (!page) return;
+    if (!page || floatingIn(page, @"header-play-button", &kPlayKey) != button) return;
     SGRConcealView(wrapperFor(button, page));
     applyPage(page);
 }
